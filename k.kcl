@@ -1,0 +1,15 @@
+package {
+    name = "kboot_queue"
+    version = "0.1.0"
+    license = "MIT"
+    description = "Laravel-style durable job queues (atomic claim, exponential backoff, dead-letter, chains & batches) and Cron task scheduler backed by kboot_orm."
+    edition = "2026"
+}
+toolchain { version = ">=0.4.0" }
+dependencies {
+    kboot_ddd = { path = "../kboot-ddd" }
+    kboot_orm = { path = "../kboot-orm" }
+}
+dev_dependencies {}
+build { entry = "kboot_queue.k" output = "build" }
+test { directory = "tests" }
