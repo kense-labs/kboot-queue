@@ -33,6 +33,7 @@ fn init_queue_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
             lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
             batch_id TEXT NOT NULL DEFAULT '',
             chain_next_id TEXT NOT NULL DEFAULT '',
+            idempotency_key TEXT NOT NULL DEFAULT '',
             available_at_ms INTEGER NOT NULL,
             reserved_at_ms INTEGER NOT NULL DEFAULT 0,
             completed_at_ms INTEGER NOT NULL DEFAULT 0,
@@ -41,6 +42,7 @@ fn init_queue_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
         );
         CREATE INDEX IF NOT EXISTS idx_kboot_jobs_claim ON _kboot_jobs(queue, status, available_at_ms);
         CREATE INDEX IF NOT EXISTS idx_kboot_jobs_lease ON _kboot_jobs(queue, status, lease_expires_at_ms);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_kboot_jobs_idem ON _kboot_jobs(queue, idempotency_key) WHERE idempotency_key != '';
 
         CREATE TABLE IF NOT EXISTS _kboot_job_batches (
             id TEXT PRIMARY KEY,
@@ -104,6 +106,97 @@ fn enqueue(db: const kboot_orm::Db&, queue: const u8[:], job_name: const u8[:],
         return kboot_ddd::err_infra("job_enqueue_failed", "failed to insert job");
     }
     id_out.append(jid.raw[..]);
+    return kboot_ddd::ok_err();
+}
+
+// Idempotent job enqueue: if a job with the same (queue, idempotency_key) already exists,
+// returns created=false with the existing job ID instead of inserting a duplicate.
+fn enqueue_unique(db: const kboot_orm::Db&, queue: const u8[:], job_name: const u8[:],
+                  payload_json: const u8[:], idempotency_key: const u8[:], delay_ms: i64,
+                  max_retries: i64, batch_id: const u8[:], id_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    if idempotency_key.len == 0 {
+        let e = enqueue(db, queue, job_name, payload_json, delay_ms, max_retries, batch_id, id_out);
+        return !kboot_ddd::is_err(e), e;
+    }
+    let jid = kboot_ddd::entity_id_new("job");
+    let now = kboot_ddd::now_ms();
+    let avail = now + (if delay_ms > 0 { delay_ms } else { 0 });
+    let stmt, err = kboot_orm::db_prepare(db, """
+        INSERT OR IGNORE INTO _kboot_jobs
+            (id, queue, job_name, payload_json, status, attempts, max_retries, batch_id, idempotency_key, available_at_ms, created_at_ms)
+        VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(err) { return false, err; }
+    let _ = kboot_orm::sqlite_bind_text(stmt, 1, jid.raw[..]);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 2, queue);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 3, job_name);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 4, payload_json);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 5, max_retries);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 6, batch_id);
+    let _ = kboot_orm::sqlite_bind_text(stmt, 7, idempotency_key);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 8, avail);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 9, now);
+    let _ = kboot_orm::sqlite_step(stmt);
+    kboot_orm::sqlite_finalize(stmt);
+
+    if kboot_orm::sqlite_changes(db.handle) > 0 {
+        id_out.append(jid.raw[..]);
+        return true, kboot_ddd::ok_err();
+    }
+    let sel, es = kboot_orm::db_prepare(db,
+        "SELECT id FROM _kboot_jobs WHERE queue = ? AND idempotency_key = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return false, es; }
+    defer kboot_orm::sqlite_finalize(sel);
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, queue);
+    let _ = kboot_orm::sqlite_bind_text(sel, 2, idempotency_key);
+    if kboot_orm::sqlite_step(sel) == kboot_orm::SQLITE_ROW {
+        kboot_orm::stmt_text(sel, 0, id_out);
+    }
+    return false, kboot_ddd::ok_err();
+}
+
+// Append a chained dependent job that stays in 'waiting_chain' until `parent_job_id` completes.
+fn enqueue_chain_next(db: const kboot_orm::Db&, parent_job_id: const u8[:], queue: const u8[:],
+                      job_name: const u8[:], payload_json: const u8[:], max_retries: i64,
+                      child_id_out: u8[>..]&) -> kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    let cid = kboot_ddd::entity_id_new("job");
+    let now = kboot_ddd::now_ms();
+    let ins, ei = kboot_orm::db_prepare(db, """
+        INSERT INTO _kboot_jobs
+            (id, queue, job_name, payload_json, status, attempts, max_retries, available_at_ms, created_at_ms)
+        VALUES (?, ?, ?, ?, 'waiting_chain', 0, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(ei) { let _ = kboot_orm::db_rollback(db); return ei; }
+    let _ = kboot_orm::sqlite_bind_text(ins, 1, cid.raw[..]);
+    let _ = kboot_orm::sqlite_bind_text(ins, 2, queue);
+    let _ = kboot_orm::sqlite_bind_text(ins, 3, job_name);
+    let _ = kboot_orm::sqlite_bind_text(ins, 4, payload_json);
+    let _ = kboot_orm::sqlite_bind_int(ins, 5, max_retries);
+    let _ = kboot_orm::sqlite_bind_int(ins, 6, now);
+    let _ = kboot_orm::sqlite_bind_int(ins, 7, now);
+    let rci = kboot_orm::sqlite_step(ins);
+    kboot_orm::sqlite_finalize(ins);
+    if rci != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_infra("chain_insert_failed", "failed creating chained job");
+    }
+
+    let lnk, el = kboot_orm::db_prepare(db,
+        "UPDATE _kboot_jobs SET chain_next_id = ? WHERE id = ? AND status IN ('pending', 'running', 'waiting_chain')");
+    if kboot_ddd::is_err(el) { let _ = kboot_orm::db_rollback(db); return el; }
+    let _ = kboot_orm::sqlite_bind_text(lnk, 1, cid.raw[..]);
+    let _ = kboot_orm::sqlite_bind_text(lnk, 2, parent_job_id);
+    let _ = kboot_orm::sqlite_step(lnk);
+    kboot_orm::sqlite_finalize(lnk);
+    if kboot_orm::sqlite_changes(db.handle) == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_conflict("chain_parent_invalid", "parent job not found or already terminal");
+    }
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return ec; }
+    child_id_out.append(cid.raw[..]);
     return kboot_ddd::ok_err();
 }
 
@@ -329,6 +422,21 @@ fn job_complete(db: const kboot_orm::Db&, job: ClaimedJob) -> kboot_ddd::DomainE
         let _ = kboot_orm::sqlite_bind_text(bstmt, 1, job.batch_id[..]);
         let _ = kboot_orm::sqlite_step(bstmt);
         kboot_orm::sqlite_finalize(bstmt);
+    }
+    if job.chain_next_id.len > 0 {
+        let cstmt, ce = kboot_orm::db_prepare(db, """
+            UPDATE _kboot_jobs
+            SET status = 'pending', available_at_ms = ?
+            WHERE id = ? AND status = 'waiting_chain'
+            """);
+        if kboot_ddd::is_err(ce) {
+            let _ = kboot_orm::db_rollback(db);
+            return ce;
+        }
+        let _ = kboot_orm::sqlite_bind_int(cstmt, 1, kboot_ddd::now_ms());
+        let _ = kboot_orm::sqlite_bind_text(cstmt, 2, job.chain_next_id[..]);
+        let _ = kboot_orm::sqlite_step(cstmt);
+        kboot_orm::sqlite_finalize(cstmt);
     }
     return kboot_orm::db_commit(db);
 }

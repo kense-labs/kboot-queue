@@ -1,8 +1,8 @@
 KLOCK	1
-project	kboot_queue	.	0.2.0	5e0f8d55f1a37ac47418baa976338ee9b14c96236f78929c14db7ef8c898c12a
-path	kboot_ddd	../kboot-ddd	0.2.0		a16040294eb31d371aaad95e76ff88ec2f5b2fd97846b5281378f8aee343fc18	
-path	kboot_orm	../kboot-orm	0.2.0		a6eda45c931950c5c72aa0b7dcc4ac3648185899016e05f930984ce929175a47	
+project	kboot_queue	.	0.3.0	7831b3cbc6ce89da13584d597797640c234aabfc5e88ec8fa1a29f0417ac2131
+path	kboot_ddd	../kboot-ddd	0.3.0		00982224f5c4004ac1f7ac400115747ed08a1cedae4e8432f74a9a27f6e3a009	
+path	kboot_orm	../kboot-orm	0.3.0		aad9a9133b3a08e26ac4c9afd2e375bf7f13ba6ed08e846c90d4fabdc3b1da44	
 edge	0	1	run	
 edge	0	2	run	
 edge	2	1	run	
-checksum	6c09f3cf0f5d41eeb0ec6920c8b43a049ce2bd341d64c1af591ac148691e6d68
+checksum	a2218f2b85b609086f885c3c00637390fdb66ab45a0dd99533c90552a6ca870e
