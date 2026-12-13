@@ -40,8 +40,8 @@ fn init_queue_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
             last_error TEXT NOT NULL DEFAULT '',
             created_at_ms INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_kboot_jobs_claim ON _kboot_jobs(queue, status, available_at_ms);
-        CREATE INDEX IF NOT EXISTS idx_kboot_jobs_lease ON _kboot_jobs(queue, status, lease_expires_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_kboot_jobs_claim ON _kboot_jobs(queue, available_at_ms, created_at_ms) WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS idx_kboot_jobs_lease ON _kboot_jobs(queue, lease_expires_at_ms) WHERE status = 'running';
         CREATE UNIQUE INDEX IF NOT EXISTS idx_kboot_jobs_idem ON _kboot_jobs(queue, idempotency_key) WHERE idempotency_key != '';
 
         CREATE TABLE IF NOT EXISTS _kboot_job_batches (
@@ -84,28 +84,13 @@ struct ClaimedJob {
 fn enqueue(db: const kboot_orm::Db&, queue: const u8[:], job_name: const u8[:],
            payload_json: const u8[:], delay_ms: i64, max_retries: i64,
            batch_id: const u8[:], id_out: u8[>..]&) -> kboot_ddd::DomainError {
-    let jid = kboot_ddd::entity_id_new("job");
+    let jid = kboot_ddd::fast_trace_id_trc();
     let now = kboot_ddd::now_ms();
     let avail = now + (if delay_ms > 0 { delay_ms } else { 0 });
-    let stmt, err = kboot_orm::db_prepare(db, """
-        INSERT INTO _kboot_jobs
-            (id, queue, job_name, payload_json, status, attempts, max_retries, batch_id, available_at_ms, created_at_ms)
-        VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
-        """);
-    if kboot_ddd::is_err(err) { return err; }
-    defer kboot_orm::sqlite_finalize(stmt);
-    let _ = kboot_orm::sqlite_bind_text(stmt, 1, jid.raw[..]);
-    let _ = kboot_orm::sqlite_bind_text(stmt, 2, queue);
-    let _ = kboot_orm::sqlite_bind_text(stmt, 3, job_name);
-    let _ = kboot_orm::sqlite_bind_text(stmt, 4, payload_json);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 5, max_retries);
-    let _ = kboot_orm::sqlite_bind_text(stmt, 6, batch_id);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 7, avail);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 8, now);
-    if kboot_orm::sqlite_step(stmt) != kboot_orm::SQLITE_DONE {
+    if kboot_orm::sqlite_job_enqueue_fast(db.handle, jid[..], queue, job_name, payload_json, max_retries, batch_id, avail, now) != 0 {
         return kboot_ddd::err_infra("job_enqueue_failed", "failed to insert job");
     }
-    id_out.append(jid.raw[..]);
+    id_out.append(jid[..]);
     return kboot_ddd::ok_err();
 }
 
@@ -303,75 +288,24 @@ fn reclaim_expired_leases(db: const kboot_orm::Db&, queue: const u8[:], now_ms: 
 // Atomically claim the next ready job in `queue` with a monotonic lease_epoch fence.
 fn claim_next_with_lease(db: const kboot_orm::Db&, queue: const u8[:], now_ms: i64, lease_ms: i64,
                          job_out: ClaimedJob&, payload_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
-    let eb = kboot_orm::db_begin(db);
-    if kboot_ddd::is_err(eb) { return false, eb; }
-
-    let sel, es = kboot_orm::db_prepare(db, """
-        SELECT id, queue, job_name, payload_json, attempts, max_retries, lease_epoch, batch_id, chain_next_id
-        FROM _kboot_jobs
-        WHERE queue = ? AND status = 'pending' AND available_at_ms <= ?
-        ORDER BY available_at_ms ASC, created_at_ms ASC
-        LIMIT 1
-        """);
-    if kboot_ddd::is_err(es) {
-        let _ = kboot_orm::db_rollback(db);
-        return false, es;
-    }
-    let _ = kboot_orm::sqlite_bind_text(sel, 1, queue);
-    let _ = kboot_orm::sqlite_bind_int(sel, 2, now_ms);
-    let rc = kboot_orm::sqlite_step(sel);
-    if rc != kboot_orm::SQLITE_ROW {
-        kboot_orm::sqlite_finalize(sel);
-        let _ = kboot_orm::db_rollback(db);
-        return false, kboot_ddd::ok_err();
-    }
-
-    var id_s: u8[>..] = []; kboot_orm::stmt_text(sel, 0, id_s);
-    var q_s: u8[>..] = []; kboot_orm::stmt_text(sel, 1, q_s);
-    var nm_s: u8[>..] = []; kboot_orm::stmt_text(sel, 2, nm_s);
-    payload_out.clear(); kboot_orm::stmt_text(sel, 3, payload_out);
-    let attempts = kboot_orm::sqlite_col_int(sel, 4) + 1;
-    let max_ret = kboot_orm::sqlite_col_int(sel, 5);
-    let cur_epoch = kboot_orm::sqlite_col_int(sel, 6);
-    let next_epoch = cur_epoch + 1;
-    var bat_s: u8[>..] = []; kboot_orm::stmt_text(sel, 7, bat_s);
-    var chn_s: u8[>..] = []; kboot_orm::stmt_text(sel, 8, chn_s);
-    kboot_orm::sqlite_finalize(sel);
-
-    let effective_lease = if lease_ms > 0 { lease_ms } else { 30000 };
-    let upd, eu = kboot_orm::db_prepare(db, """
-        UPDATE _kboot_jobs
-        SET status = 'running', attempts = ?, lease_epoch = ?, reserved_at_ms = ?, lease_expires_at_ms = ?
-        WHERE id = ? AND status = 'pending' AND lease_epoch = ?
-        """);
-    if kboot_ddd::is_err(eu) {
-        let _ = kboot_orm::db_rollback(db);
-        return false, eu;
-    }
-    let _ = kboot_orm::sqlite_bind_int(upd, 1, attempts);
-    let _ = kboot_orm::sqlite_bind_int(upd, 2, next_epoch);
-    let _ = kboot_orm::sqlite_bind_int(upd, 3, now_ms);
-    let _ = kboot_orm::sqlite_bind_int(upd, 4, now_ms + effective_lease);
-    let _ = kboot_orm::sqlite_bind_text(upd, 5, id_s[..]);
-    let _ = kboot_orm::sqlite_bind_int(upd, 6, cur_epoch);
-    let _ = kboot_orm::sqlite_step(upd);
-    kboot_orm::sqlite_finalize(upd);
-
-    let changed = kboot_orm::sqlite_changes(db.handle);
-    let ec = kboot_orm::db_commit(db);
-    if kboot_ddd::is_err(ec) || changed == 0 {
-        return false, ec;
-    }
-
+    var meta: i64[3] = [0; 3];
+    var id_b: u8[>..] = [];
+    var nm_b: u8[>..] = [];
+    var bt_b: u8[>..] = [];
+    var ch_b: u8[>..] = [];
+    payload_out.clear();
+    let rc = kboot_orm::sqlite_job_claim_fast(db.handle, queue, now_ms, lease_ms, meta, id_b, nm_b, payload_out, bt_b, ch_b);
+    if rc < 0 { return false, kboot_ddd::err_infra("job_claim_failed", "failed claiming job"); }
+    if rc == 0 { return false, kboot_ddd::ok_err(); }
     job_out = ClaimedJob {
-        id: kboot_ddd::clip(id_s[..], 63),
-        queue: kboot_ddd::clip(q_s[..], 63),
-        job_name: kboot_ddd::clip(nm_s[..], 127),
-        attempts: attempts,
-        max_retries: max_ret,
-        lease_epoch: next_epoch,
-        batch_id: kboot_ddd::clip(bat_s[..], 63),
-        chain_next_id: kboot_ddd::clip(chn_s[..], 63),
+        id: kboot_ddd::clip(id_b[..], 63),
+        queue: kboot_ddd::clip(queue, 63),
+        job_name: kboot_ddd::clip(nm_b[..], 127),
+        attempts: meta[0],
+        max_retries: meta[1],
+        lease_epoch: meta[2],
+        batch_id: kboot_ddd::clip(bt_b[..], 63),
+        chain_next_id: kboot_ddd::clip(ch_b[..], 63),
     };
     return true, kboot_ddd::ok_err();
 }
@@ -385,6 +319,15 @@ fn claim_next(db: const kboot_orm::Db&, queue: const u8[:], now_ms: i64,
 // Atomically complete a claimed job ONLY while caller owns (status='running', lease_epoch).
 // Updates batch completion counters inside the same transaction so stale workers never double-count.
 fn job_complete(db: const kboot_orm::Db&, job: ClaimedJob) -> kboot_ddd::DomainError {
+    // Fast single-FFI ACID atomic path when no batch/chain follow-up is needed
+    let needs_tx = job.batch_id.len > 0 || job.chain_next_id.len > 0;
+    if !needs_tx {
+        let ok = kboot_orm::sqlite_job_complete_fast(db.handle, job.id[..], job.lease_epoch, kboot_ddd::now_ms());
+        if ok <= 0 {
+            return kboot_ddd::err_concurrency("stale job lease: job is no longer owned by this worker");
+        }
+        return kboot_ddd::ok_err();
+    }
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
