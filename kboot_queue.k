@@ -602,3 +602,111 @@ fn schedule_claim_due(db: const kboot_orm::Db&, name: const u8[:], now_ms: i64, 
     kboot_orm::sqlite_finalize(stmt);
     return kboot_orm::sqlite_changes(db.handle) > 0;
 }
+
+// ---------------------------------------------------------------------------
+// Compile-Time Declarative `@Job` Worker & `@Scheduled` Cron Auto-Discovery (v0.4.0)
+// Workers live in `namespace kboot_jobs`:
+//   @kboot_queue::Job("billing", 3)
+//   fn kboot_jobs::charge_card(db: const kboot_orm::Db&, ctx: Ctx&, job: kboot_queue::ClaimedJob, payload: const u8[:]) -> kboot_ddd::DomainError
+//   @kboot_queue::Scheduled("*/5 * * * *", "prune_sessions")
+//   fn kboot_jobs::prune_sessions(db: const kboot_orm::Db&, ctx: Ctx&, now_ms: i64)
+// ---------------------------------------------------------------------------
+
+fn job_leaf_name(qualified: const u8[:]) -> const u8[:] {
+    var pos: i64 = 0;
+    loop {
+        let sep = find(qualified[pos..], "::");
+        if sep < 0 { return qualified[pos..]; }
+        pos = pos + sep + 2;
+    }
+}
+
+fn dispatch_registered_job<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, job: ClaimedJob,
+                                payload: const u8[:]) -> bool, kboot_ddd::DomainError {
+    const for <Name, Worker, Meta> in decorated<Job, namespace kboot_jobs> {
+        let leaf = job_leaf_name(Name);
+        let name_ok = (job.job_name[..] == Name) || (job.job_name[..] == leaf);
+        let queue_ok = (Meta.queue == "*") || (Meta.queue == job.queue[..]);
+        if name_ok && queue_ok {
+            let herr = Worker(db, ctx, job, payload);
+            if kboot_ddd::is_err(herr) {
+                let _, ferr = job_fail(db, job, herr.message[..], 1000);
+                return true, if kboot_ddd::is_err(ferr) { ferr } else { herr };
+            }
+            return true, job_complete(db, job);
+        }
+    }
+    return false, kboot_ddd::err_not_found("job_handler", job.job_name[..]);
+}
+
+fn run_worker_once<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, queue: const u8[:],
+                        now_ms: i64, lease_ms: i64) -> bool, kboot_ddd::DomainError {
+    var job = ClaimedJob { .. };
+    var payload: u8[>..] = [];
+    let claimed, cerr = claim_next_with_lease(db, queue, now_ms, lease_ms, job, payload);
+    if kboot_ddd::is_err(cerr) || !claimed { return false, cerr; }
+    return dispatch_registered_job(db, ctx, job, payload[..]);
+}
+
+// Convert UTC epoch milliseconds to (minute, hour, dom, month, dow) using Howard Hinnant's civil-from-days.
+fn utc_parts_from_ms(now_ms: i64) -> i64, i64, i64, i64, i64 {
+    let sec = now_ms / 1000;
+    let total_min = sec / 60;
+    let minute = total_min % 60;
+    let total_hr = total_min / 60;
+    let hour = total_hr % 24;
+    let days = total_hr / 24;
+    let dow = (days + 4) % 7; // 1970-01-01 was Thursday (4); 0 = Sunday
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dom = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + (if mp < 10 { 3 } else { -9 });
+    return minute, hour, dom, month, dow;
+}
+
+// Evaluate every `@Scheduled(cron, name)` task in `namespace kboot_jobs` and run due ones once per minute.
+fn tick_scheduled_jobs<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, now_ms: i64) -> i64 {
+    let minute, hour, dom, month, dow = utc_parts_from_ms(now_ms);
+    let cur_min_start = (now_ms / 60000) * 60000;
+    let next_min_start = cur_min_start + 60000;
+    var ran: i64 = 0;
+    const for <Name, Task, Meta> in decorated<Scheduled, namespace kboot_jobs> {
+        if cron_matches(Meta.cron, minute, hour, dom, month, dow) {
+            let _ = schedule_register(db, Meta.name, Meta.cron, 60000, cur_min_start);
+            if schedule_claim_due(db, Meta.name, now_ms, next_min_start) {
+                Task(db, ctx, now_ms);
+                ran += 1;
+            }
+        }
+    }
+    return ran;
+}
+
+fn jobs_manifest_json(out: u8[>..]&) {
+    out.append("{\"jobs\":[");
+    var jc: i64 = 0;
+    const for <Name, Worker, Meta> in decorated<Job, namespace kboot_jobs> {
+        if jc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"name\":"); json::format_string(out, job_leaf_name(Name));
+        out.append(",\"queue\":"); json::format_string(out, Meta.queue);
+        out.append(",\"max_retries\":"); json::format_int(out, Meta.max_retries);
+        out.push('}');
+        jc += 1;
+    }
+    out.append("],\"schedules\":[");
+    var sc: i64 = 0;
+    const for <Name, Task, Meta> in decorated<Scheduled, namespace kboot_jobs> {
+        if sc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"name\":"); json::format_string(out, Meta.name);
+        out.append(",\"cron\":"); json::format_string(out, Meta.cron);
+        out.push('}');
+        sc += 1;
+    }
+    out.append("]}");
+}

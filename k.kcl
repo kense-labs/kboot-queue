@@ -1,6 +1,6 @@
 package {
     name = "kboot_queue"
-    version = "0.3.0"
+    version = "0.4.0"
     license = "MIT"
     description = "Laravel-style durable job queues (atomic claim, exponential backoff, dead-letter, chains & batches) and Cron task scheduler backed by kboot_orm."
     edition = "2026"
