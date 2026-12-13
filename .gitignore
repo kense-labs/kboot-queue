@@ -1,0 +1,9 @@
+.DS_Store
+build/
+.k-state/
+*.o
+*.dylib
+*.so
+*.db
+*.db-shm
+*.db-wal
