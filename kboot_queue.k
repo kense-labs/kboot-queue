@@ -27,40 +27,41 @@ fn init_queue_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
             job_name TEXT NOT NULL,
             payload_json TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
-            attempts INTEGER NOT NULL DEFAULT 0,
-            max_retries INTEGER NOT NULL DEFAULT 3,
-            lease_epoch INTEGER NOT NULL DEFAULT 0,
-            lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+            attempts BIGINT NOT NULL DEFAULT 0,
+            max_retries BIGINT NOT NULL DEFAULT 3,
+            lease_epoch BIGINT NOT NULL DEFAULT 0,
+            lease_expires_at_ms BIGINT NOT NULL DEFAULT 0,
             batch_id TEXT NOT NULL DEFAULT '',
             chain_next_id TEXT NOT NULL DEFAULT '',
             idempotency_key TEXT NOT NULL DEFAULT '',
-            available_at_ms INTEGER NOT NULL,
-            reserved_at_ms INTEGER NOT NULL DEFAULT 0,
-            completed_at_ms INTEGER NOT NULL DEFAULT 0,
+            available_at_ms BIGINT NOT NULL,
+            reserved_at_ms BIGINT NOT NULL DEFAULT 0,
+            completed_at_ms BIGINT NOT NULL DEFAULT 0,
             last_error TEXT NOT NULL DEFAULT '',
-            created_at_ms INTEGER NOT NULL
+            created_at_ms BIGINT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_kboot_jobs_claim ON _kboot_jobs(queue, available_at_ms, created_at_ms) WHERE status = 'pending';
         CREATE INDEX IF NOT EXISTS idx_kboot_jobs_lease ON _kboot_jobs(queue, lease_expires_at_ms) WHERE status = 'running';
+        CREATE INDEX IF NOT EXISTS idx_kboot_jobs_chain_next ON _kboot_jobs(chain_next_id) WHERE chain_next_id != '';
         CREATE UNIQUE INDEX IF NOT EXISTS idx_kboot_jobs_idem ON _kboot_jobs(queue, idempotency_key) WHERE idempotency_key != '';
 
         CREATE TABLE IF NOT EXISTS _kboot_job_batches (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
-            total_jobs INTEGER NOT NULL DEFAULT 0,
-            completed_jobs INTEGER NOT NULL DEFAULT 0,
-            failed_jobs INTEGER NOT NULL DEFAULT 0,
+            total_jobs BIGINT NOT NULL DEFAULT 0,
+            completed_jobs BIGINT NOT NULL DEFAULT 0,
+            failed_jobs BIGINT NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'running',
-            created_at_ms INTEGER NOT NULL
+            created_at_ms BIGINT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS _kboot_schedules (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL UNIQUE,
             cron_expr TEXT NOT NULL,
-            interval_ms INTEGER NOT NULL DEFAULT 0,
-            next_run_ms INTEGER NOT NULL,
-            last_run_ms INTEGER NOT NULL DEFAULT 0,
+            interval_ms BIGINT NOT NULL DEFAULT 0,
+            next_run_ms BIGINT NOT NULL,
+            last_run_ms BIGINT NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'active'
         );
         """);
@@ -84,10 +85,11 @@ struct ClaimedJob {
 fn enqueue(db: const kboot_orm::Db&, queue: const u8[:], job_name: const u8[:],
            payload_json: const u8[:], delay_ms: i64, max_retries: i64,
            batch_id: const u8[:], id_out: u8[>..]&) -> kboot_ddd::DomainError {
-    let jid = kboot_ddd::fast_trace_id_trc();
+    let jid = kboot_ddd::entity_id_new("job").raw;
     let now = kboot_ddd::now_ms();
-    let avail = now + (if delay_ms > 0 { delay_ms } else { 0 });
-    if kboot_orm::sqlite_job_enqueue_fast(db.handle, jid[..], queue, job_name, payload_json, max_retries, batch_id, avail, now) != 0 {
+    let eff_retries = if max_retries > 0 { max_retries } else { 1 };
+    let avail = if delay_ms > 0 { kboot_orm::orm_sat_exp_ms(now, delay_ms) } else { now };
+    if kboot_orm::sqlite_job_enqueue_fast(db.handle, jid[..], queue, job_name, payload_json, eff_retries, batch_id, avail, now) != 0 {
         return kboot_ddd::err_infra("job_enqueue_failed", "failed to insert job");
     }
     id_out.append(jid[..]);
@@ -105,7 +107,8 @@ fn enqueue_unique(db: const kboot_orm::Db&, queue: const u8[:], job_name: const 
     }
     let jid = kboot_ddd::entity_id_new("job");
     let now = kboot_ddd::now_ms();
-    let avail = now + (if delay_ms > 0 { delay_ms } else { 0 });
+    let eff_retries = if max_retries > 0 { max_retries } else { 1 };
+    let avail = if delay_ms > 0 { kboot_orm::orm_sat_exp_ms(now, delay_ms) } else { now };
     let stmt, err = kboot_orm::db_prepare(db, """
         INSERT OR IGNORE INTO _kboot_jobs
             (id, queue, job_name, payload_json, status, attempts, max_retries, batch_id, idempotency_key, available_at_ms, created_at_ms)
@@ -116,13 +119,16 @@ fn enqueue_unique(db: const kboot_orm::Db&, queue: const u8[:], job_name: const 
     let _ = kboot_orm::sqlite_bind_text(stmt, 2, queue);
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, job_name);
     let _ = kboot_orm::sqlite_bind_text(stmt, 4, payload_json);
-    let _ = kboot_orm::sqlite_bind_int(stmt, 5, max_retries);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 5, eff_retries);
     let _ = kboot_orm::sqlite_bind_text(stmt, 6, batch_id);
     let _ = kboot_orm::sqlite_bind_text(stmt, 7, idempotency_key);
     let _ = kboot_orm::sqlite_bind_int(stmt, 8, avail);
     let _ = kboot_orm::sqlite_bind_int(stmt, 9, now);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rci = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if rci != kboot_orm::SQLITE_DONE {
+        return false, kboot_ddd::err_infra("job_enqueue_failed", "failed inserting unique job");
+    }
 
     if kboot_orm::sqlite_changes(db.handle) > 0 {
         id_out.append(jid.raw[..]);
@@ -134,20 +140,49 @@ fn enqueue_unique(db: const kboot_orm::Db&, queue: const u8[:], job_name: const 
     defer kboot_orm::sqlite_finalize(sel);
     let _ = kboot_orm::sqlite_bind_text(sel, 1, queue);
     let _ = kboot_orm::sqlite_bind_text(sel, 2, idempotency_key);
-    if kboot_orm::sqlite_step(sel) == kboot_orm::SQLITE_ROW {
+    let rcs = kboot_orm::sqlite_step(sel);
+    if rcs == kboot_orm::SQLITE_ROW {
         kboot_orm::stmt_text(sel, 0, id_out);
+    } else if rcs != kboot_orm::SQLITE_DONE {
+        return false, kboot_ddd::err_infra("job_enqueue_lookup_failed", "failed looking up existing unique job");
     }
     return false, kboot_ddd::ok_err();
 }
 
-// Append a chained dependent job that stays in 'waiting_chain' until `parent_job_id` completes.
+// Append a chained dependent job that stays in 'waiting_chain' until `parent_job_id` completes (max depth 64).
 fn enqueue_chain_next(db: const kboot_orm::Db&, parent_job_id: const u8[:], queue: const u8[:],
                       job_name: const u8[:], payload_json: const u8[:], max_retries: i64,
                       child_id_out: u8[>..]&) -> kboot_ddd::DomainError {
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
+    // Verify chain depth < 64 so cascade fail/restore never silently truncates descendants
+    var anc_id: u8[>..] = [];
+    anc_id.append(parent_job_id);
+    var depth: i64 = 1;
+    while depth < 64 {
+        let psel, eps = kboot_orm::db_prepare(db, "SELECT id FROM _kboot_jobs WHERE chain_next_id = ? LIMIT 1");
+        if kboot_ddd::is_err(eps) { let _ = kboot_orm::db_rollback(db); return eps; }
+        let _ = kboot_orm::sqlite_bind_text(psel, 1, anc_id[..]);
+        var prev_id: u8[>..] = [];
+        let prc = kboot_orm::sqlite_step(psel);
+        if prc == kboot_orm::SQLITE_ROW { kboot_orm::stmt_text(psel, 0, prev_id); }
+        kboot_orm::sqlite_finalize(psel);
+        if prc == kboot_orm::SQLITE_DONE { break; }
+        if prc != kboot_orm::SQLITE_ROW {
+            let _ = kboot_orm::db_rollback(db);
+            return kboot_ddd::err_infra("chain_depth_query_failed", "failed inspecting job chain ancestry");
+        }
+        depth += 1;
+        anc_id.clear();
+        anc_id.append(prev_id[..]);
+    }
+    if depth >= 64 {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_validation("chain_depth", "job chain depth exceeds maximum of 64 hops");
+    }
     let cid = kboot_ddd::entity_id_new("job");
     let now = kboot_ddd::now_ms();
+    let eff_retries = if max_retries > 0 { max_retries } else { 1 };
     let ins, ei = kboot_orm::db_prepare(db, """
         INSERT INTO _kboot_jobs
             (id, queue, job_name, payload_json, status, attempts, max_retries, available_at_ms, created_at_ms)
@@ -158,7 +193,7 @@ fn enqueue_chain_next(db: const kboot_orm::Db&, parent_job_id: const u8[:], queu
     let _ = kboot_orm::sqlite_bind_text(ins, 2, queue);
     let _ = kboot_orm::sqlite_bind_text(ins, 3, job_name);
     let _ = kboot_orm::sqlite_bind_text(ins, 4, payload_json);
-    let _ = kboot_orm::sqlite_bind_int(ins, 5, max_retries);
+    let _ = kboot_orm::sqlite_bind_int(ins, 5, eff_retries);
     let _ = kboot_orm::sqlite_bind_int(ins, 6, now);
     let _ = kboot_orm::sqlite_bind_int(ins, 7, now);
     let rci = kboot_orm::sqlite_step(ins);
@@ -169,15 +204,19 @@ fn enqueue_chain_next(db: const kboot_orm::Db&, parent_job_id: const u8[:], queu
     }
 
     let lnk, el = kboot_orm::db_prepare(db,
-        "UPDATE _kboot_jobs SET chain_next_id = ? WHERE id = ? AND status IN ('pending', 'running', 'waiting_chain')");
+        "UPDATE _kboot_jobs SET chain_next_id = ? WHERE id = ? AND status IN ('pending', 'running', 'waiting_chain') AND chain_next_id = ''");
     if kboot_ddd::is_err(el) { let _ = kboot_orm::db_rollback(db); return el; }
     let _ = kboot_orm::sqlite_bind_text(lnk, 1, cid.raw[..]);
     let _ = kboot_orm::sqlite_bind_text(lnk, 2, parent_job_id);
-    let _ = kboot_orm::sqlite_step(lnk);
+    let rcl = kboot_orm::sqlite_step(lnk);
     kboot_orm::sqlite_finalize(lnk);
+    if rcl != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_infra("chain_link_failed", "failed linking chained job");
+    }
     if kboot_orm::sqlite_changes(db.handle) == 0 {
         let _ = kboot_orm::db_rollback(db);
-        return kboot_ddd::err_conflict("chain_parent_invalid", "parent job not found or already terminal");
+        return kboot_ddd::err_conflict("chain_parent_invalid", "parent job not found, terminal, or already chained");
     }
     let ec = kboot_orm::db_commit(db);
     if kboot_ddd::is_err(ec) { return ec; }
@@ -205,14 +244,61 @@ fn batch_create(db: const kboot_orm::Db&, name: const u8[:], total_jobs: i64, id
 
 // Reclaim running jobs whose worker lease has expired (crash recovery).
 // Jobs that already exhausted max_retries move atomically to dead-letter ('failed')
+fn cascade_chain_update(db: const kboot_orm::Db&, start_next_id: const u8[:],
+                        upd_sql: const u8[:], err_code: const u8[:], err_msg: const u8[:]) -> kboot_ddd::DomainError {
+    var cur_id: u8[>..] = [];
+    cur_id.append(start_next_id);
+    for _ in 64 {
+        if cur_id.len == 0 { break; }
+        var next_hop: u8[>..] = [];
+        let sel, es = kboot_orm::db_prepare(db, "SELECT chain_next_id FROM _kboot_jobs WHERE id = ? LIMIT 1");
+        if kboot_ddd::is_err(es) { return es; }
+        let _ = kboot_orm::sqlite_bind_text(sel, 1, cur_id[..]);
+        let rcs = kboot_orm::sqlite_step(sel);
+        if rcs == kboot_orm::SQLITE_ROW {
+            kboot_orm::stmt_text(sel, 0, next_hop);
+        }
+        kboot_orm::sqlite_finalize(sel);
+        if rcs != kboot_orm::SQLITE_ROW && rcs != kboot_orm::SQLITE_DONE {
+            return kboot_ddd::err_infra(err_code, err_msg);
+        }
+
+        let upd, eu = kboot_orm::db_prepare(db, upd_sql);
+        if kboot_ddd::is_err(eu) { return eu; }
+        let _ = kboot_orm::sqlite_bind_text(upd, 1, cur_id[..]);
+        let rcu = kboot_orm::sqlite_step(upd);
+        kboot_orm::sqlite_finalize(upd);
+        if rcu != kboot_orm::SQLITE_DONE {
+            return kboot_ddd::err_infra(err_code, err_msg);
+        }
+        cur_id.clear();
+        cur_id.append(next_hop[..]);
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Cascade parent terminal failure transitively across waiting_chain descendants (up to 64 hops).
+fn cascade_fail_chain(db: const kboot_orm::Db&, start_next_id: const u8[:]) -> kboot_ddd::DomainError {
+    return cascade_chain_update(db, start_next_id,
+        "UPDATE _kboot_jobs SET status = 'failed', last_error = 'parent_job_failed' WHERE id = ? AND status = 'waiting_chain'",
+        "chain_cascade_failed", "failed cascading parent failure to chained job");
+}
+
+// Restore downstream jobs that were cascade-failed when a dead-lettered parent is replayed.
+fn cascade_restore_chain(db: const kboot_orm::Db&, start_next_id: const u8[:]) -> kboot_ddd::DomainError {
+    return cascade_chain_update(db, start_next_id,
+        "UPDATE _kboot_jobs SET status = 'waiting_chain', last_error = '' WHERE id = ? AND status = 'failed' AND last_error = 'parent_job_failed'",
+        "chain_restore_failed", "failed restoring chained job on dead-letter replay");
+}
+
 // and update their batch counters; remaining jobs return to 'pending' for retry.
 fn reclaim_expired_leases(db: const kboot_orm::Db&, queue: const u8[:], now_ms: i64) -> i64, kboot_ddd::DomainError {
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return 0, eb; }
 
-    // 1. Dead-letter expired jobs that have exhausted attempts, updating batch counters atomically
+    // 1. Dead-letter expired jobs that have exhausted attempts, updating batch counters & cancelling chained children atomically
     let sel_dead, ed = kboot_orm::db_prepare(db, """
-        SELECT id, batch_id FROM _kboot_jobs
+        SELECT id, batch_id, chain_next_id FROM _kboot_jobs
         WHERE queue = ? AND status = 'running' AND lease_expires_at_ms > 0
           AND lease_expires_at_ms <= ? AND attempts >= max_retries
         """);
@@ -224,13 +310,23 @@ fn reclaim_expired_leases(db: const kboot_orm::Db&, queue: const u8[:], now_ms: 
     let _ = kboot_orm::sqlite_bind_int(sel_dead, 2, now_ms);
     var dead_ids: u8[..63][>..<] = [];
     var dead_bats: u8[..63][>..<] = [];
-    while kboot_orm::sqlite_step(sel_dead) == kboot_orm::SQLITE_ROW {
+    var dead_chains: u8[..63][>..<] = [];
+    var s_dead_rc: i32 = kboot_orm::SQLITE_DONE;
+    loop {
+        s_dead_rc = kboot_orm::sqlite_step(sel_dead);
+        if s_dead_rc != kboot_orm::SQLITE_ROW { break; }
         var jid: u8[>..] = []; kboot_orm::stmt_text(sel_dead, 0, jid);
         var bid: u8[>..] = []; kboot_orm::stmt_text(sel_dead, 1, bid);
+        var cid: u8[>..] = []; kboot_orm::stmt_text(sel_dead, 2, cid);
         dead_ids.push(kboot_ddd::clip(jid[..], 63));
         dead_bats.push(kboot_ddd::clip(bid[..], 63));
+        dead_chains.push(kboot_ddd::clip(cid[..], 63));
     }
     kboot_orm::sqlite_finalize(sel_dead);
+    if s_dead_rc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, kboot_ddd::err_infra("reclaim_select_failed", "failed scanning expired dead jobs");
+    }
 
     var reclaimed: i64 = 0;
     for i in dead_ids.len {
@@ -239,24 +335,43 @@ fn reclaim_expired_leases(db: const kboot_orm::Db&, queue: const u8[:], now_ms: 
             SET status = 'failed', lease_expires_at_ms = 0, last_error = 'lease_expired_max_retries'
             WHERE id = ? AND status = 'running'
             """);
-        if !kboot_ddd::is_err(eud) {
-            let _ = kboot_orm::sqlite_bind_text(udead, 1, dead_ids[i][..]);
-            let _ = kboot_orm::sqlite_step(udead);
-            kboot_orm::sqlite_finalize(udead);
-            if kboot_orm::sqlite_changes(db.handle) > 0 {
-                reclaimed += 1;
-                if dead_bats[i].len > 0 {
-                    let bstmt, be = kboot_orm::db_prepare(db, """
-                        UPDATE _kboot_job_batches
-                        SET failed_jobs = failed_jobs + 1,
-                            status = CASE WHEN completed_jobs + failed_jobs + 1 >= total_jobs THEN 'finished' ELSE status END
-                        WHERE id = ?
-                        """);
-                    if !kboot_ddd::is_err(be) {
-                        let _ = kboot_orm::sqlite_bind_text(bstmt, 1, dead_bats[i][..]);
-                        let _ = kboot_orm::sqlite_step(bstmt);
-                        kboot_orm::sqlite_finalize(bstmt);
-                    }
+        if kboot_ddd::is_err(eud) {
+            let _ = kboot_orm::db_rollback(db);
+            return 0, eud;
+        }
+        let _ = kboot_orm::sqlite_bind_text(udead, 1, dead_ids[i][..]);
+        let urc = kboot_orm::sqlite_step(udead);
+        kboot_orm::sqlite_finalize(udead);
+        if urc != kboot_orm::SQLITE_DONE {
+            let _ = kboot_orm::db_rollback(db);
+            return 0, kboot_ddd::err_infra("job_reclaim_failed", "failed dead-lettering expired job");
+        }
+        if kboot_orm::sqlite_changes(db.handle) > 0 {
+            reclaimed += 1;
+            if dead_bats[i].len > 0 {
+                let bstmt, be = kboot_orm::db_prepare(db, """
+                    UPDATE _kboot_job_batches
+                    SET failed_jobs = failed_jobs + 1,
+                        status = CASE WHEN completed_jobs + failed_jobs + 1 >= total_jobs THEN 'finished' ELSE status END
+                    WHERE id = ?
+                    """);
+                if kboot_ddd::is_err(be) {
+                    let _ = kboot_orm::db_rollback(db);
+                    return 0, be;
+                }
+                let _ = kboot_orm::sqlite_bind_text(bstmt, 1, dead_bats[i][..]);
+                let brc = kboot_orm::sqlite_step(bstmt);
+                kboot_orm::sqlite_finalize(bstmt);
+                if brc != kboot_orm::SQLITE_DONE {
+                    let _ = kboot_orm::db_rollback(db);
+                    return 0, kboot_ddd::err_infra("batch_update_failed", "failed updating batch counter");
+                }
+            }
+            if dead_chains[i].len > 0 {
+                let ecf = cascade_fail_chain(db, dead_chains[i][..]);
+                if kboot_ddd::is_err(ecf) {
+                    let _ = kboot_orm::db_rollback(db);
+                    return 0, ecf;
                 }
             }
         }
@@ -276,18 +391,27 @@ fn reclaim_expired_leases(db: const kboot_orm::Db&, queue: const u8[:], now_ms: 
     let _ = kboot_orm::sqlite_bind_int(upd, 1, now_ms);
     let _ = kboot_orm::sqlite_bind_text(upd, 2, queue);
     let _ = kboot_orm::sqlite_bind_int(upd, 3, now_ms);
-    let _ = kboot_orm::sqlite_step(upd);
+    let rcu = kboot_orm::sqlite_step(upd);
     kboot_orm::sqlite_finalize(upd);
+    if rcu != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, kboot_ddd::err_infra("job_reclaim_failed", "failed requeuing expired jobs");
+    }
     reclaimed += kboot_orm::sqlite_changes(db.handle);
 
     let ec = kboot_orm::db_commit(db);
-    if kboot_ddd::is_err(ec) { return 0, ec; }
+    if kboot_ddd::is_err(ec) {
+        return 0, ec;
+    }
     return reclaimed, kboot_ddd::ok_err();
 }
 
 // Atomically claim the next ready job in `queue` with a monotonic lease_epoch fence.
 fn claim_next_with_lease(db: const kboot_orm::Db&, queue: const u8[:], now_ms: i64, lease_ms: i64,
                          job_out: ClaimedJob&, payload_out: u8[>..]&) -> bool, kboot_ddd::DomainError {
+    if lease_ms <= 0 {
+        return false, kboot_ddd::err_validation("lease_ms", "job lease_ms must be positive");
+    }
     var meta: i64[3] = [0; 3];
     var id_b: u8[>..] = [];
     var nm_b: u8[>..] = [];
@@ -317,20 +441,32 @@ fn claim_next(db: const kboot_orm::Db&, queue: const u8[:], now_ms: i64,
 }
 
 // Atomically complete a claimed job ONLY while caller owns (status='running', lease_epoch).
-// Updates batch completion counters inside the same transaction so stale workers never double-count.
+// Always reads live `chain_next_id` inside the transaction so children attached while running are never stranded.
 fn job_complete(db: const kboot_orm::Db&, job: ClaimedJob) -> kboot_ddd::DomainError {
-    // Fast single-FFI ACID atomic path when no batch/chain follow-up is needed
-    let needs_tx = job.batch_id.len > 0 || job.chain_next_id.len > 0;
-    if !needs_tx {
-        let ok = kboot_orm::sqlite_job_complete_fast(db.handle, job.id[..], job.lease_epoch, kboot_ddd::now_ms());
-        if ok <= 0 {
-            return kboot_ddd::err_concurrency("stale job lease: job is no longer owned by this worker");
-        }
-        return kboot_ddd::ok_err();
-    }
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
+    var live_chain: u8[>..] = [];
+    let csel, ecs = kboot_orm::db_prepare(db, "SELECT chain_next_id FROM _kboot_jobs WHERE id = ? LIMIT 1");
+    if kboot_ddd::is_err(ecs) {
+        let _ = kboot_orm::db_rollback(db);
+        return ecs;
+    }
+    let _ = kboot_orm::sqlite_bind_text(csel, 1, job.id[..]);
+    let csrc = kboot_orm::sqlite_step(csel);
+    if csrc == kboot_orm::SQLITE_ROW {
+        kboot_orm::stmt_text(csel, 0, live_chain);
+    }
+    kboot_orm::sqlite_finalize(csel);
+    if csrc != kboot_orm::SQLITE_ROW {
+        let _ = kboot_orm::db_rollback(db);
+        if csrc == kboot_orm::SQLITE_DONE {
+            return kboot_ddd::err_concurrency("stale job lease: job no longer exists");
+        }
+        return kboot_ddd::err_infra("job_chain_read_failed", "failed reading live chain_next_id before job completion");
+    }
+
+    let now = kboot_ddd::now_ms();
     let stmt, err = kboot_orm::db_prepare(db, """
         UPDATE _kboot_jobs
         SET status = 'completed', completed_at_ms = ?, lease_expires_at_ms = 0
@@ -340,11 +476,15 @@ fn job_complete(db: const kboot_orm::Db&, job: ClaimedJob) -> kboot_ddd::DomainE
         let _ = kboot_orm::db_rollback(db);
         return err;
     }
-    let _ = kboot_orm::sqlite_bind_int(stmt, 1, kboot_ddd::now_ms());
+    let _ = kboot_orm::sqlite_bind_int(stmt, 1, now);
     let _ = kboot_orm::sqlite_bind_text(stmt, 2, job.id[..]);
     let _ = kboot_orm::sqlite_bind_int(stmt, 3, job.lease_epoch);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rcs = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if rcs != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_infra("job_complete_failed", "failed updating completed job");
+    }
 
     if kboot_orm::sqlite_changes(db.handle) == 0 {
         let _ = kboot_orm::db_rollback(db);
@@ -363,10 +503,15 @@ fn job_complete(db: const kboot_orm::Db&, job: ClaimedJob) -> kboot_ddd::DomainE
             return be;
         }
         let _ = kboot_orm::sqlite_bind_text(bstmt, 1, job.batch_id[..]);
-        let _ = kboot_orm::sqlite_step(bstmt);
+        let rcb = kboot_orm::sqlite_step(bstmt);
         kboot_orm::sqlite_finalize(bstmt);
+        if rcb != kboot_orm::SQLITE_DONE {
+            let _ = kboot_orm::db_rollback(db);
+            return kboot_ddd::err_infra("batch_update_failed", "failed incrementing completed batch count");
+        }
     }
-    if job.chain_next_id.len > 0 {
+    let next_id = if live_chain.len > 0 { live_chain[..] } else { job.chain_next_id[..] };
+    if next_id.len > 0 {
         let cstmt, ce = kboot_orm::db_prepare(db, """
             UPDATE _kboot_jobs
             SET status = 'pending', available_at_ms = ?
@@ -376,24 +521,50 @@ fn job_complete(db: const kboot_orm::Db&, job: ClaimedJob) -> kboot_ddd::DomainE
             let _ = kboot_orm::db_rollback(db);
             return ce;
         }
-        let _ = kboot_orm::sqlite_bind_int(cstmt, 1, kboot_ddd::now_ms());
-        let _ = kboot_orm::sqlite_bind_text(cstmt, 2, job.chain_next_id[..]);
-        let _ = kboot_orm::sqlite_step(cstmt);
+        let _ = kboot_orm::sqlite_bind_int(cstmt, 1, now);
+        let _ = kboot_orm::sqlite_bind_text(cstmt, 2, next_id);
+        let rcc = kboot_orm::sqlite_step(cstmt);
         kboot_orm::sqlite_finalize(cstmt);
+        if rcc != kboot_orm::SQLITE_DONE {
+            let _ = kboot_orm::db_rollback(db);
+            return kboot_ddd::err_infra("chain_wake_failed", "failed waking chained child job");
+        }
     }
-    return kboot_orm::db_commit(db);
+    let ec = kboot_orm::db_commit(db);
+    return ec;
 }
 
 // Fail a job (fenced by lease_epoch): schedules exponential backoff retry if attempts < max_retries,
-// otherwise moves atomically to dead-letter ('failed') and updates batch completion status.
+// otherwise moves atomically to dead-letter ('failed'), updates batch counters, and fails waiting chain child.
 fn job_fail(db: const kboot_orm::Db&, job: ClaimedJob, reason: const u8[:], base_backoff_ms: i64) -> bool, kboot_ddd::DomainError {
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return false, eb; }
 
+    var live_chain: u8[>..] = [];
+    let csel, ecs = kboot_orm::db_prepare(db, "SELECT chain_next_id FROM _kboot_jobs WHERE id = ? LIMIT 1");
+    if kboot_ddd::is_err(ecs) {
+        let _ = kboot_orm::db_rollback(db);
+        return false, ecs;
+    }
+    let _ = kboot_orm::sqlite_bind_text(csel, 1, job.id[..]);
+    let csrc = kboot_orm::sqlite_step(csel);
+    if csrc == kboot_orm::SQLITE_ROW {
+        kboot_orm::stmt_text(csel, 0, live_chain);
+    }
+    kboot_orm::sqlite_finalize(csel);
+    if csrc != kboot_orm::SQLITE_ROW {
+        let _ = kboot_orm::db_rollback(db);
+        if csrc == kboot_orm::SQLITE_DONE {
+            return false, kboot_ddd::err_concurrency("stale job lease: job no longer exists");
+        }
+        return false, kboot_ddd::err_infra("job_chain_read_failed", "failed reading live chain_next_id before job failure");
+    }
+
     let dead = job.attempts >= job.max_retries;
     let next_status = if dead { "failed" } else { "pending" };
+    let safe_base = clamp(base_backoff_ms, 0, 86400000);
     let shift = clamp(job.attempts - 1, 0, 10);
-    let delay = base_backoff_ms * (1 << shift);
+    let delay = safe_base * (1 << shift);
     let next_avail = if dead { 0 } else { kboot_ddd::now_ms() + delay };
 
     let stmt, err = kboot_orm::db_prepare(db, """
@@ -410,8 +581,12 @@ fn job_fail(db: const kboot_orm::Db&, job: ClaimedJob, reason: const u8[:], base
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, reason);
     let _ = kboot_orm::sqlite_bind_text(stmt, 4, job.id[..]);
     let _ = kboot_orm::sqlite_bind_int(stmt, 5, job.lease_epoch);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rcs = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if rcs != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return false, kboot_ddd::err_infra("job_fail_failed", "failed updating failed job");
+    }
 
     if kboot_orm::sqlite_changes(db.handle) == 0 {
         let _ = kboot_orm::db_rollback(db);
@@ -430,26 +605,86 @@ fn job_fail(db: const kboot_orm::Db&, job: ClaimedJob, reason: const u8[:], base
             return dead, be;
         }
         let _ = kboot_orm::sqlite_bind_text(bstmt, 1, job.batch_id[..]);
-        let _ = kboot_orm::sqlite_step(bstmt);
+        let rcb = kboot_orm::sqlite_step(bstmt);
         kboot_orm::sqlite_finalize(bstmt);
+        if rcb != kboot_orm::SQLITE_DONE {
+            let _ = kboot_orm::db_rollback(db);
+            return dead, kboot_ddd::err_infra("batch_update_failed", "failed updating batch failure count");
+        }
+    }
+    let next_id = if live_chain.len > 0 { live_chain[..] } else { job.chain_next_id[..] };
+    if dead && next_id.len > 0 {
+        let ecf = cascade_fail_chain(db, next_id);
+        if kboot_ddd::is_err(ecf) {
+            let _ = kboot_orm::db_rollback(db);
+            return dead, ecf;
+        }
     }
     let ec = kboot_orm::db_commit(db);
     return dead, ec;
 }
 
-// Replay a dead-lettered job back to 'pending' with fresh attempts.
+// Replay a dead-lettered job back to 'pending' with fresh attempts and atomically roll back batch failed_jobs & cascade-failed children.
+// Refuses to replay any chained child whose predecessor is not 'completed'.
 fn job_replay_dead_letter(db: const kboot_orm::Db&, job_id: const u8[:], now_ms: i64) -> bool {
+    if kboot_ddd::is_err(kboot_orm::db_begin(db)) { return false; }
+    var batch_id: u8[>..] = [];
+    var chain_next: u8[>..] = [];
+    let sel, es = kboot_orm::db_prepare(db, """
+        SELECT batch_id, chain_next_id FROM _kboot_jobs
+        WHERE id = ? AND status = 'failed'
+          AND NOT EXISTS (SELECT 1 FROM _kboot_jobs p WHERE p.chain_next_id = _kboot_jobs.id AND p.status != 'completed')
+        LIMIT 1
+        """);
+    if kboot_ddd::is_err(es) { let _ = kboot_orm::db_rollback(db); return false; }
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, job_id);
+    if kboot_orm::sqlite_step(sel) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(sel);
+        let _ = kboot_orm::db_rollback(db);
+        return false;
+    }
+    kboot_orm::stmt_text(sel, 0, batch_id);
+    kboot_orm::stmt_text(sel, 1, chain_next);
+    kboot_orm::sqlite_finalize(sel);
+
     let stmt, err = kboot_orm::db_prepare(db, """
         UPDATE _kboot_jobs
         SET status = 'pending', attempts = 0, available_at_ms = ?, lease_expires_at_ms = 0, last_error = ''
         WHERE id = ? AND status = 'failed'
+          AND NOT EXISTS (SELECT 1 FROM _kboot_jobs p WHERE p.chain_next_id = _kboot_jobs.id AND p.status != 'completed')
         """);
-    if kboot_ddd::is_err(err) { return false; }
+    if kboot_ddd::is_err(err) { let _ = kboot_orm::db_rollback(db); return false; }
     let _ = kboot_orm::sqlite_bind_int(stmt, 1, now_ms);
     let _ = kboot_orm::sqlite_bind_text(stmt, 2, job_id);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rc = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
-    return kboot_orm::sqlite_changes(db.handle) > 0;
+    if rc != kboot_orm::SQLITE_DONE || kboot_orm::sqlite_changes(db.handle) == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return false;
+    }
+    if batch_id.len > 0 {
+        let bstmt, be = kboot_orm::db_prepare(db, """
+            UPDATE _kboot_job_batches
+            SET failed_jobs = CASE WHEN failed_jobs > 0 THEN failed_jobs - 1 ELSE 0 END,
+                status = 'running'
+            WHERE id = ?
+            """);
+        if kboot_ddd::is_err(be) { let _ = kboot_orm::db_rollback(db); return false; }
+        let _ = kboot_orm::sqlite_bind_text(bstmt, 1, batch_id[..]);
+        let rcb = kboot_orm::sqlite_step(bstmt);
+        kboot_orm::sqlite_finalize(bstmt);
+        if rcb != kboot_orm::SQLITE_DONE { let _ = kboot_orm::db_rollback(db); return false; }
+    }
+    if chain_next.len > 0 {
+        if kboot_ddd::is_err(cascade_restore_chain(db, chain_next[..])) {
+            let _ = kboot_orm::db_rollback(db);
+            return false;
+        }
+    }
+    if kboot_ddd::is_err(kboot_orm::db_commit(db)) {
+        return false;
+    }
+    return true;
 }
 
 fn queue_count_status(db: const kboot_orm::Db&, queue: const u8[:], status: const u8[:]) -> i64 {
@@ -463,47 +698,95 @@ fn queue_count_status(db: const kboot_orm::Db&, queue: const u8[:], status: cons
 
 // ---------------------------------------------------------------------------
 // Cron Expression Matcher (5-field standard cron: min hour dom month dow)
-// Supports *, */step, exact value, comma lists (1,15,30), and ranges (1-5).
+// Supports *, */step, lo-hi/step, start/step, comma lists, wrap ranges, and dow 7 == 0 (Sun).
 // ---------------------------------------------------------------------------
 
-fn cron_field_matches(expr: const u8[:], val: i64) -> bool {
+fn cron_parse_nonneg(s: const u8[:]) -> i64, bool {
+    if s.len == 0 { return 0, false; }
+    for c in s { if c < '0' || c > '9' { return 0, false; } }
+    return parse_int(s, 10);
+}
+
+fn cron_field_matches_bounded(expr: const u8[:], val: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    if val < min_v || val > max_v { return false; }
     let e = trim(expr);
+    if e.len == 0 { return false; }
     if e == "*" { return true; }
+    let parse_max = if is_dow { 7 } else { max_v };
+    var matched = false;
     var pos: i64 = 0;
     while pos <= e.len {
         let comma = find(e[pos..], ",");
         let end = if comma < 0 { e.len } else { pos + comma };
         let part = trim(e[pos..end]);
-        if starts_with(part, "*/") {
-            let step, ok = parse_int(part[2..], 10);
-            if ok && step > 0 && (val % step) == 0 { return true; }
+        if part.len == 0 { return false; }
+        let slash = find(part, "/");
+        var step: i64 = 1;
+        var base = part;
+        if slash >= 0 {
+            let st, oks = cron_parse_nonneg(part[slash + 1..]);
+            if !oks || st <= 0 { return false; }
+            step = st;
+            base = part[..slash];
+        }
+        if base == "*" {
+            if ((val - min_v) % step) == 0 { matched = true; }
         } else {
-            let dash = find(part, "-");
-            if dash > 0 {
-                let lo, ok1 = parse_int(part[..dash], 10);
-                let hi, ok2 = parse_int(part[dash + 1..], 10);
-                if ok1 && ok2 && val >= lo && val <= hi { return true; }
+            let dash = find(base, "-");
+            if dash >= 0 {
+                var lo, ok1 = cron_parse_nonneg(base[..dash]);
+                var hi, ok2 = cron_parse_nonneg(base[dash + 1..]);
+                if !ok1 || !ok2 || lo < min_v || lo > parse_max || hi < min_v || hi > parse_max { return false; }
+                if is_dow && lo == 0 && hi == 7 {
+                    if val >= 0 && val <= 6 && (val % step) == 0 { matched = true; }
+                } else {
+                    if is_dow {
+                        if lo == 7 { lo = 0; }
+                        if hi == 7 { hi = 0; }
+                    }
+                    if lo <= hi {
+                        if val >= lo && val <= hi && ((val - lo) % step) == 0 { matched = true; }
+                    } else {
+                        if val >= lo && val <= max_v && ((val - lo) % step) == 0 { matched = true; }
+                        if val >= min_v && val <= hi && (((val - min_v) + (max_v - lo + 1)) % step) == 0 { matched = true; }
+                    }
+                }
             } else {
-                let exact, ok = parse_int(part, 10);
-                if ok && val == exact { return true; }
+                var exact, ok = cron_parse_nonneg(base);
+                if !ok || exact < min_v || exact > parse_max { return false; }
+                if is_dow && exact == 7 { exact = 0; }
+                if slash >= 0 {
+                    if val >= exact && val <= max_v && ((val - exact) % step) == 0 { matched = true; }
+                } else if val == exact {
+                    matched = true;
+                }
             }
         }
         if comma < 0 { break; }
         pos = end + 1;
     }
-    return false;
+    return matched;
+}
+
+fn cron_field_matches(expr: const u8[:], val: i64) -> bool {
+    return cron_field_matches_bounded(expr, val, 0, 59, false);
 }
 
 fn cron_matches(expr: const u8[:], minute: i64, hour: i64, dom: i64, month: i64, dow: i64) -> bool {
     let vals: i64[5] = [minute, hour, dom, month, dow];
+    let mins: i64[5] = [0, 0, 1, 1, 0];
+    let maxs: i64[5] = [59, 23, 31, 12, 6];
     var pos: i64 = 0;
     var field_idx: i64 = 0;
-    while pos < expr.len && field_idx < 5 {
-        while pos < expr.len && expr[pos] == ' ' { pos += 1; }
+    while pos < expr.len {
+        while pos < expr.len && (expr[pos] == ' ' || expr[pos] == '\t') { pos += 1; }
         if pos >= expr.len { break; }
+        if field_idx >= 5 { return false; }
         var end = pos;
-        while end < expr.len && expr[end] != ' ' { end += 1; }
-        if !cron_field_matches(expr[pos..end], vals[field_idx]) { return false; }
+        while end < expr.len && expr[end] != ' ' && expr[end] != '\t' { end += 1; }
+        if !cron_field_matches_bounded(expr[pos..end], vals[field_idx], mins[field_idx], maxs[field_idx], field_idx == 4) {
+            return false;
+        }
         field_idx += 1;
         pos = end;
     }
@@ -525,7 +808,9 @@ fn schedule_register(db: const kboot_orm::Db&, name: const u8[:], cron_expr: con
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, cron_expr);
     let _ = kboot_orm::sqlite_bind_int(stmt, 4, interval_ms);
     let _ = kboot_orm::sqlite_bind_int(stmt, 5, first_run_ms);
-    let _ = kboot_orm::sqlite_step(stmt);
+    if kboot_orm::sqlite_step(stmt) != kboot_orm::SQLITE_DONE {
+        return kboot_ddd::err_infra("schedule_register_failed", "failed registering schedule");
+    }
     return kboot_ddd::ok_err();
 }
 
@@ -541,8 +826,9 @@ fn schedule_claim_due(db: const kboot_orm::Db&, name: const u8[:], now_ms: i64, 
     let _ = kboot_orm::sqlite_bind_int(stmt, 2, now_ms);
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, name);
     let _ = kboot_orm::sqlite_bind_int(stmt, 4, now_ms);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rc = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if rc != kboot_orm::SQLITE_DONE { return false; }
     return kboot_orm::sqlite_changes(db.handle) > 0;
 }
 
@@ -579,6 +865,7 @@ fn dispatch_registered_job<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, job: Claime
             return true, job_complete(db, job);
         }
     }
+    let _, _ = job_fail(db, job, "unregistered job handler", 1000);
     return false, kboot_ddd::err_not_found("job_handler", job.job_name[..]);
 }
 
@@ -652,4 +939,16 @@ fn jobs_manifest_json(out: u8[>..]&) {
         sc += 1;
     }
     out.append("]}");
+}
+
+// ---------------------------------------------------------------------------
+// Fluent UFCS Chaining API on `ClaimedJob`
+// ---------------------------------------------------------------------------
+
+fn complete(job: ClaimedJob, db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
+    return job_complete(db, job);
+}
+
+fn fail(job: ClaimedJob, db: const kboot_orm::Db&, err_msg: const u8[:], base_backoff_ms: i64) -> bool, kboot_ddd::DomainError {
+    return job_fail(db, job, err_msg, base_backoff_ms);
 }
