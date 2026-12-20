@@ -7,8 +7,8 @@ package {
 }
 toolchain { version = ">=0.8.3" }
 dependencies {
-    kboot_ddd = { path = "../kboot-ddd" }
-    kboot_orm = { path = "../kboot-orm" }
+    kboot_ddd = { git = "kense-labs/kboot-ddd" ref = "main" }
+    kboot_orm = { git = "kense-labs/kboot-orm" ref = "main" }
 }
 dev_dependencies {}
 build { entry = "kboot_queue.k" output = "build" }
