@@ -952,3 +952,129 @@ fn complete(job: ClaimedJob, db: const kboot_orm::Db&) -> kboot_ddd::DomainError
 fn fail(job: ClaimedJob, db: const kboot_orm::Db&, err_msg: const u8[:], base_backoff_ms: i64) -> bool, kboot_ddd::DomainError {
     return job_fail(db, job, err_msg, base_backoff_ms);
 }
+
+// ---------------------------------------------------------------------------
+// Async-First `@AsyncJob` & Disposable `JobLeaseGuard` (`using var lease = ...`)
+// (Formally verified by specs/tla/AsyncJobLeaseCancel.tla)
+// ---------------------------------------------------------------------------
+
+decorator AsyncJob(queue: const u8[:], max_retries: i64) on async fn;
+
+// Fixed-layout (`AK_FIXED`), cancel-safe disposable job lease guard.
+// If an async worker returns false OR is cancelled mid-await before `job_lease_complete` succeeds,
+// `dispose()` automatically marks the job failed/requeued with lease_epoch fencing (zero stranded leases!).
+struct JobLeaseGuard {
+    db: kboot_orm::Db = kboot_orm::Db { .. },
+    job_id: u8[64] = [0; 64],
+    job_id_len: i32 = 0,
+    queue: u8[64] = [0; 64],
+    queue_len: i32 = 0,
+    job_name: u8[64] = [0; 64],
+    job_name_len: i32 = 0,
+    batch_id: u8[64] = [0; 64],
+    batch_id_len: i32 = 0,
+    chain_next_id: u8[64] = [0; 64],
+    chain_next_id_len: i32 = 0,
+    lease_epoch: i64 = 0,
+    attempts: i64 = 0,
+    max_retries: i64 = 3,
+    active: bool = false,
+    completed: bool = false,
+}
+
+fn queue_copy_fixed(dst: u8[:], len_out: i32&, src: const u8[:]) {
+    let n = if src.len > dst.len { dst.len } else { src.len };
+    for i in n { dst[i] = src[i]; }
+    len_out = n as! i32;
+}
+
+fn job_lease_to_claimed(g: const JobLeaseGuard&) -> ClaimedJob {
+    return ClaimedJob {
+        id: kboot_ddd::clip(g.job_id[..g.job_id_len], 63),
+        queue: kboot_ddd::clip(g.queue[..g.queue_len], 63),
+        job_name: kboot_ddd::clip(g.job_name[..g.job_name_len], 63),
+        attempts: g.attempts,
+        max_retries: g.max_retries,
+        lease_epoch: g.lease_epoch,
+        batch_id: kboot_ddd::clip(g.batch_id[..g.batch_id_len], 63),
+        chain_next_id: kboot_ddd::clip(g.chain_next_id[..g.chain_next_id_len], 63),
+    };
+}
+
+fn job_lease_claim_using(db: kboot_orm::Db, queue: const u8[:], now_ms: i64, lease_ms: i64,
+                         payload_out: u8[>..]&) -> JobLeaseGuard {
+    var job = ClaimedJob { .. };
+    payload_out.clear();
+    let ok, err = claim_next_with_lease(db, queue, now_ms, lease_ms, job, payload_out);
+    if !ok || kboot_ddd::is_err(err) { return JobLeaseGuard { .. }; }
+    var g = JobLeaseGuard {
+        db: db,
+        lease_epoch: job.lease_epoch,
+        attempts: job.attempts,
+        max_retries: job.max_retries,
+        active: true,
+        completed: false,
+        ..
+    };
+    queue_copy_fixed(g.job_id[..], g.job_id_len, job.id[..]);
+    queue_copy_fixed(g.queue[..], g.queue_len, job.queue[..]);
+    queue_copy_fixed(g.job_name[..], g.job_name_len, job.job_name[..]);
+    queue_copy_fixed(g.batch_id[..], g.batch_id_len, job.batch_id[..]);
+    queue_copy_fixed(g.chain_next_id[..], g.chain_next_id_len, job.chain_next_id[..]);
+    return g;
+}
+
+fn job_lease_complete(g: JobLeaseGuard&) -> bool {
+    if !g.active || g.completed { return false; }
+    let cj = job_lease_to_claimed(g);
+    let err = job_complete(g.db, cj);
+    if !kboot_ddd::is_err(err) {
+        g.completed = true;
+        g.active = false;
+        return true;
+    }
+    return false;
+}
+
+fn job_lease_fail(g: JobLeaseGuard&, reason: const u8[:], base_backoff_ms: i64 = 1000) -> bool {
+    if !g.active || g.completed { return false; }
+    g.active = false;
+    let cj = job_lease_to_claimed(g);
+    let dead, _ = job_fail(g.db, cj, reason, base_backoff_ms);
+    return dead;
+}
+
+fn dispose(g: JobLeaseGuard&) {
+    if g.active && !g.completed {
+        g.active = false;
+        let cj = job_lease_to_claimed(g);
+        let _, _ = job_fail(g.db, cj, "async_worker_cancelled_or_unsettled", 100);
+    }
+}
+
+// Compile-time async job worker runner using `using var lease = job_lease_claim_using(...)`.
+// Handler signature in `namespace kboot_jobs`:
+//   @AsyncJob("default", 3)
+//   async fn kboot_jobs::my_job(db: kboot_orm::Db, ctx: Ctx&, job_id: const u8[:], payload: const u8[:]) -> bool
+async fn run_async_worker_once<Ctx>(db: kboot_orm::Db, ctx: Ctx&, queue: const u8[:],
+                                    now_ms: i64, lease_ms: i64) -> bool {
+    var payload: u8[>..] = [];
+    using var lease = job_lease_claim_using(db, queue, now_ms, lease_ms, payload);
+    if !lease.active { return false; }
+    const for <Name, Worker, Meta> in decorated<AsyncJob, namespace kboot_jobs> {
+        let leaf = job_leaf_name(Name);
+        let name_ok = (lease.job_name[..lease.job_name_len] == Name) || (lease.job_name[..lease.job_name_len] == leaf);
+        let queue_ok = (Meta.queue == "*") || (Meta.queue == lease.queue[..lease.queue_len]);
+        if name_ok && queue_ok {
+            let ok = await Worker(db, ctx, lease.job_id[..lease.job_id_len], payload[..]);
+            if ok {
+                let _ = job_lease_complete(lease);
+            } else {
+                let _ = job_lease_fail(lease, "async_job_returned_false", 100);
+            }
+            return true;
+        }
+    }
+    let _ = job_lease_fail(lease, "unregistered_async_job_handler", 100);
+    return false;
+}
