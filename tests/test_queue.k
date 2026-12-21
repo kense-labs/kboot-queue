@@ -1,7 +1,76 @@
 import std;
+import ffi;
+import tasks;
 import kboot_queue from "..";
 import kboot_orm;
 import kboot_ddd;
+
+struct PoolTestCtx {
+    done_ptr: u64 = 0,
+}
+
+@kboot_queue::Job("poolq", 2)
+async fn kboot_jobs::pool_work(db: kboot_orm::Db, ctx: PoolTestCtx, job_id: const u8[:], payload: const u8[:]) -> bool {
+    let _ = db; let _ = job_id;
+    let _ = await delay_ms(5);
+    if ctx.done_ptr != 0 {
+        let _ = ffi::atomic_add_i64(ctx.done_ptr, 1);
+    }
+    return find(payload, "fail") < 0;
+}
+
+async fn stop_pool_after_delay(ctrl: kboot_queue::WorkerPoolControl, wait_ms: i64) -> bool {
+    let _ = await delay_ms(wait_ms);
+    kboot_queue::worker_pool_begin_stop(ctrl);
+    return true;
+}
+
+async fn test_concurrent_worker_pool_drain() -> bool {
+    using var db = kboot_orm::db_open_using(":memory:");
+    assert(db.handle != 0 && kboot_queue::init_queue_tables(db).is_ok());
+
+    let done_ptr = ffi::alloc(8);
+    assert(done_ptr != 0);
+    defer ffi::free(done_ptr);
+    ffi::atomic_store_i64(done_ptr, 0);
+
+    // Enqueue 5 succeeding jobs + 1 failing job
+    for i in 0..5 {
+        var jid: u8[>..] = [];
+        assert(kboot_queue::enqueue(db, "poolq", "pool_work", "{\"ok\":true}", 0, 2, "", jid).is_ok());
+    }
+    var bad_id: u8[>..] = [];
+    assert(kboot_queue::enqueue(db, "poolq", "pool_work", "{\"fail\":true}", 0, 1, "", bad_id).is_ok());
+
+    // 1. Bounded concurrency=3 `task_scope()` pool drains all 6 jobs cleanly (5 completed + 1 failed, in_flight == 0)
+    {
+        using var ctrl = kboot_queue::worker_pool_control_open(3);
+        let pctx = PoolTestCtx { done_ptr: done_ptr };
+        let processed = kboot_queue::run_worker_pool(db, pctx, "poolq", ctrl, 30000, 2, 6);
+        var in_f: i64 = 0; var clm: i64 = 0; var cmp: i64 = 0; var fld: i64 = 0; var stp = false;
+        kboot_queue::worker_pool_stats(ctrl, in_f, clm, cmp, fld, stp);
+        assert(processed == 6 && in_f == 0 && clm == 6 && cmp == 5 && fld == 1);
+        assert(ffi::atomic_load_i64(done_ptr) == 6);
+    }
+
+    // 2. Graceful stop signal mid-flight: stops claiming new jobs & drains in-flight to 0
+    {
+        for _ in 0..4 {
+            var jid: u8[>..] = [];
+            assert(kboot_queue::enqueue(db, "poolq", "pool_work", "{\"ok\":true}", 0, 2, "", jid).is_ok());
+        }
+        using var ctrl2 = kboot_queue::worker_pool_control_open(2);
+        let pctx = PoolTestCtx { done_ptr: done_ptr };
+        let processed2, stopped_ok = await tasks::join2(
+            kboot_queue::run_worker_pool_async(db, pctx, "poolq", ctrl2, 30000, 2, 0),
+            stop_pool_after_delay(ctrl2, 12)
+        );
+        var in_f: i64 = 0; var clm: i64 = 0; var cmp: i64 = 0; var fld: i64 = 0; var stp = false;
+        kboot_queue::worker_pool_stats(ctrl2, in_f, clm, cmp, fld, stp);
+        assert(stopped_ok && stp && in_f == 0 && processed2 == clm && clm == cmp + fld);
+    }
+    return true;
+}
 
 @kboot_queue::Job("emails", 3)
 async fn send_welcome_email(payload: const u8[:]) -> bool {
@@ -321,6 +390,8 @@ fn main() {
     let got_f2, _ = kboot_queue::claim_next(db, "flq", now + 200000, fj2, fp2);
     let dlq_f2, ef2 = fj2.fail(db, "transient", 10);
     assert(got_f2 && !dlq_f2 && ef2.is_ok());
+
+    assert(test_concurrent_worker_pool_drain().join());
 
     print("kboot_queue tests passed");
 }

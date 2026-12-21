@@ -7,10 +7,9 @@ import std;
 import json;
 import kboot_ddd;
 import kboot_orm;
-
-// ---------------------------------------------------------------------------
+import ffi;
+import tasks;
 // Compile-Time Job & Schedule Decorators
-// ---------------------------------------------------------------------------
 
 // Async-First default job & schedule decorators (`on async fn`)
 decorator Job(queue: const u8[:], max_retries: i64) on async fn;
@@ -1125,4 +1124,191 @@ async fn run_worker_once<Ctx>(db: kboot_orm::Db, ctx: const Ctx&, queue: const u
 async fn run_async_worker_once<Ctx>(db: kboot_orm::Db, ctx: const Ctx&, queue: const u8[:],
                                     now_ms: i64, lease_ms: i64) -> bool {
     return await run_worker_once(db, ctx, queue, now_ms, lease_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Concurrent Async Worker Pool & Graceful Drain (`WorkerPoolControl`)
+// Formally verified by specs/tla/AsyncWorkerPoolDrain.tla
+// ---------------------------------------------------------------------------
+
+// Slab layout (6 x i64 words = 48 bytes):
+// [0]=stopping, [1]=in_flight, [2]=claimed, [3]=completed, [4]=failed, [5]=max_concurrency
+struct WorkerPoolControl {
+    ptr: u64 = 0,
+}
+
+fn worker_pool_control_open(max_concurrency: i64 = 4) -> WorkerPoolControl {
+    let mc = if max_concurrency < 1 { 1 } else if max_concurrency > 64 { 64 } else { max_concurrency };
+    let p = ffi::alloc(48);
+    if p == 0 { return WorkerPoolControl { ptr: 0 }; }
+    ffi::atomic_store_i64(p + 0, 0);
+    ffi::atomic_store_i64(p + 8, 0);
+    ffi::atomic_store_i64(p + 16, 0);
+    ffi::atomic_store_i64(p + 24, 0);
+    ffi::atomic_store_i64(p + 32, 0);
+    ffi::atomic_store_i64(p + 40, mc);
+    return WorkerPoolControl { ptr: p };
+}
+
+fn worker_pool_begin_stop(ctrl: WorkerPoolControl) {
+    if ctrl.ptr != 0 {
+        ffi::atomic_store_i64(ctrl.ptr + 0, 1);
+    }
+}
+
+fn worker_pool_is_stopping(ctrl: WorkerPoolControl) -> bool {
+    if ctrl.ptr == 0 { return true; }
+    return ffi::atomic_load_i64(ctrl.ptr + 0) != 0;
+}
+
+fn worker_pool_stats(ctrl: WorkerPoolControl, in_flight_out: i64&, claimed_out: i64&,
+                     completed_out: i64&, failed_out: i64&, stopping_out: bool&) {
+    if ctrl.ptr == 0 {
+        in_flight_out = 0; claimed_out = 0; completed_out = 0; failed_out = 0; stopping_out = true;
+        return;
+    }
+    stopping_out = ffi::atomic_load_i64(ctrl.ptr + 0) != 0;
+    in_flight_out = ffi::atomic_load_i64(ctrl.ptr + 8);
+    claimed_out = ffi::atomic_load_i64(ctrl.ptr + 16);
+    completed_out = ffi::atomic_load_i64(ctrl.ptr + 24);
+    failed_out = ffi::atomic_load_i64(ctrl.ptr + 32);
+}
+
+fn worker_pool_close(ctrl: WorkerPoolControl&) {
+    if ctrl.ptr == 0 { return; }
+    let p = ctrl.ptr;
+    ctrl.ptr = 0;
+    ffi::atomic_store_i64(p + 0, 1);
+    ffi::free(p);
+}
+
+fn dispose(ctrl: WorkerPoolControl&) {
+    worker_pool_close(ctrl);
+}
+
+struct WorkerPayloadBuf {
+    data: u8[1024] = [0; 1024],
+    len: i32 = 0,
+}
+
+async fn worker_pool_run_slot_async<Ctx>(db: kboot_orm::Db, ctx: Ctx, lease: JobLeaseGuard,
+                                         pbuf: WorkerPayloadBuf, ctrl: WorkerPoolControl) {
+    using var g = lease;
+    var settled = false;
+    defer {
+        if !settled && ctrl.ptr != 0 {
+            let _ = ffi::atomic_add_i64(ctrl.ptr + 32, 1);
+        }
+        if ctrl.ptr != 0 {
+            let _ = ffi::atomic_add_i64(ctrl.ptr + 8, -1);
+        }
+    };
+    const for <Name, Worker, Meta> in decorated<Job, namespace kboot_jobs> {
+        let leaf = job_leaf_name(Name);
+        let name_ok = (g.job_name[..g.job_name_len] == Name) || (g.job_name[..g.job_name_len] == leaf);
+        let queue_ok = (Meta.queue == "*") || (Meta.queue == g.queue[..g.queue_len]);
+        if name_ok && queue_ok {
+            let ok = await Worker(db, ctx, g.job_id[..g.job_id_len], pbuf.data[..pbuf.len]);
+            if ok {
+                let _ = job_lease_complete(g);
+                if ctrl.ptr != 0 { let _ = ffi::atomic_add_i64(ctrl.ptr + 24, 1); }
+                settled = true;
+                return;
+            } else {
+                let _ = job_lease_fail(g, "async_job_returned_false", 100);
+                if ctrl.ptr != 0 { let _ = ffi::atomic_add_i64(ctrl.ptr + 32, 1); }
+                settled = true;
+                return;
+            }
+        }
+    }
+    let _ = job_lease_fail(g, "unregistered_async_job_handler", 100);
+    if ctrl.ptr != 0 { let _ = ffi::atomic_add_i64(ctrl.ptr + 32, 1); }
+    settled = true;
+}
+
+// Run a bounded concurrent `@Job` worker pool over `task_scope()` (`scope.spawn(..., max_concurrency)`).
+// Stops claiming immediately when `worker_pool_begin_stop(ctrl)` fires (or `max_jobs` claimed),
+// and drains all in-flight jobs to 0 via `scope.join_all()` before returning.
+fn run_worker_pool<Ctx>(db: kboot_orm::Db, ctx: Ctx, queue: const u8[:],
+                        ctrl: WorkerPoolControl, lease_ms: i64 = 30000,
+                        poll_ms: i64 = 5, max_jobs: i64 = 0) -> i64 {
+    if ctrl.ptr == 0 { return 0; }
+    let max_conc = ffi::atomic_load_i64(ctrl.ptr + 40);
+    let eff_poll = if poll_ms > 0 { poll_ms } else { 5 };
+    var idle_polls: i64 = 0;
+
+    task_scope() { scope =>
+        loop {
+            if worker_pool_is_stopping(ctrl) || is_cancelled() { break; }
+            let cur_claimed = ffi::atomic_load_i64(ctrl.ptr + 16);
+            if max_jobs > 0 && cur_claimed >= max_jobs { break; }
+
+            let in_f = ffi::atomic_load_i64(ctrl.ptr + 8);
+            if in_f < max_conc {
+                var payload: u8[>..] = [];
+                let lease = job_lease_claim_using(db, queue, kboot_ddd::now_ms(), lease_ms, payload);
+                if lease.active {
+                    idle_polls = 0;
+                    var pbuf = WorkerPayloadBuf { .. };
+                    queue_copy_fixed(pbuf.data[..], pbuf.len, payload[..]);
+                    let _ = ffi::atomic_add_i64(ctrl.ptr + 16, 1);
+                    let _ = ffi::atomic_add_i64(ctrl.ptr + 8, 1);
+                    let _ = scope.spawn(worker_pool_run_slot_async(db, ctx, lease, pbuf, ctrl), max_conc);
+                } else {
+                    idle_polls += 1;
+                    if (idle_polls % 10) == 0 {
+                        let _, _ = reclaim_expired_leases(db, queue, kboot_ddd::now_ms());
+                    }
+                }
+            }
+
+            var steps: i64 = 0;
+            while scope.active() > 0 && steps < 8 {
+                let _ = scope.step();
+                steps += 1;
+            }
+            if scope.active() > 0 {
+                let _ = scope.wait_for(1);
+            } else {
+                sleep_ms(eff_poll);
+            }
+        }
+        scope.join_all();
+    }
+    return ffi::atomic_load_i64(ctrl.ptr + 24) + ffi::atomic_load_i64(ctrl.ptr + 32);
+}
+
+// Cooperative `async fn` worker pool runner (borrow-free: composable with `tasks::join2` / `tasks::timeout`).
+// Honors `worker_pool_begin_stop(ctrl)` & task cancellation and settles every claimed lease before exit.
+async fn run_worker_pool_async<Ctx>(db: kboot_orm::Db, ctx: Ctx, queue: u8[..63],
+                                    ctrl: WorkerPoolControl, lease_ms: i64 = 30000,
+                                    poll_ms: i64 = 5, max_jobs: i64 = 0) -> i64 {
+    if ctrl.ptr == 0 { return 0; }
+    let eff_poll = if poll_ms > 0 { poll_ms } else { 5 };
+    var idle_polls: i64 = 0;
+
+    loop {
+        if worker_pool_is_stopping(ctrl) || is_cancelled() { break; }
+        let cur_claimed = ffi::atomic_load_i64(ctrl.ptr + 16);
+        if max_jobs > 0 && cur_claimed >= max_jobs { break; }
+
+        var payload: u8[>..] = [];
+        let lease = job_lease_claim_using(db, queue[..], kboot_ddd::now_ms(), lease_ms, payload);
+        if lease.active {
+            idle_polls = 0;
+            var pbuf = WorkerPayloadBuf { .. };
+            queue_copy_fixed(pbuf.data[..], pbuf.len, payload[..]);
+            let _ = ffi::atomic_add_i64(ctrl.ptr + 16, 1);
+            let _ = ffi::atomic_add_i64(ctrl.ptr + 8, 1);
+            await worker_pool_run_slot_async(db, ctx, lease, pbuf, ctrl);
+        } else {
+            idle_polls += 1;
+            if (idle_polls % 10) == 0 {
+                let _, _ = reclaim_expired_leases(db, queue[..], kboot_ddd::now_ms());
+            }
+            let _ = await delay_ms(eff_poll);
+        }
+    }
+    return ffi::atomic_load_i64(ctrl.ptr + 24) + ffi::atomic_load_i64(ctrl.ptr + 32);
 }
