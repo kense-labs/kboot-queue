@@ -706,10 +706,15 @@ fn queue_count_status(db: const kboot_orm::Db&, queue: const u8[:], status: cons
 // Supports *, */step, lo-hi/step, start/step, comma lists, wrap ranges, and dow 7 == 0 (Sun).
 // ---------------------------------------------------------------------------
 
-fn cron_parse_nonneg(s: const u8[:]) -> i64, bool {
-    if s.len == 0 { return 0, false; }
-    for c in s { if c < '0' || c > '9' { return 0, false; } }
-    return parse_int(s, 10);
+checkfree fn cron_parse_nonneg(s: const u8[:]) -> i64, bool {
+    guard s.len > 0 && s.len <= 18 else { return 0, false; }
+    var acc: i64 = 0;
+    for i in 0..s.len {
+        let c = s[i];
+        guard c >= '0' && c <= '9' else { return 0, false; }
+        acc = acc * 10 + ((c - '0') as i64);
+    }
+    return acc, true;
 }
 
 fn cron_field_matches_bounded(expr: const u8[:], val: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {

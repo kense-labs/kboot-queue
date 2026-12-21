@@ -1,8 +1,8 @@
 KLOCK	1
 project	kboot_queue	.	0.5.0	07f81468048a85557f156dc99af3b676056de84548ee89b56c5a4990449e1607
-git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	b1b50ef92a05d0c3702945b229e84e00229702ce	41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	main
-git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	38c6f892a331b95fb054210ca9820974edec7ea1	10a8f6398f44e0415d8f11eca483900d502ba36f6a960fc4417130ab05de0c68	main
+git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	91d4077cff5293b33bfd49caf80df3d801a1994b	ac1dfd6dc57a2ed4ce970876b0f5becc2a0ed5b3bbc62f3ea8e790e70ed83733	main
+git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	e1ad24743f6feb7eb09fdfd5a162610634c8d020	4796de04022388ed2e2ffd7a0e15b1ad17fbcbaf51c28ccc773fc4a412c10052	main
 edge	0	1	run	main
 edge	0	2	run	main
 edge	2	1	run	main
-checksum	dfa228291449972f074663d52e2f4c40dbeb2de467fe632d18c41ab991f3ce2b
+checksum	8e16a7b4ff095aecebe431f2bdb2bda7e9eb107cd94240748df958820fd91de9
