@@ -12,8 +12,13 @@ import kboot_orm;
 // Compile-Time Job & Schedule Decorators
 // ---------------------------------------------------------------------------
 
-decorator Job(queue: const u8[:], max_retries: i64) on fn;
-decorator Scheduled(cron: const u8[:], name: const u8[:]) on fn;
+// Async-First default job & schedule decorators (`on async fn`)
+decorator Job(queue: const u8[:], max_retries: i64) on async fn;
+decorator Scheduled(cron: const u8[:], name: const u8[:]) on async fn;
+
+// Explicit synchronous escape-hatch decorators (`*Sync`, `on fn`)
+decorator JobSync(queue: const u8[:], max_retries: i64) on fn;
+decorator ScheduledSync(cron: const u8[:], name: const u8[:]) on fn;
 
 // ---------------------------------------------------------------------------
 // Queue Schema Initialization
@@ -850,9 +855,9 @@ fn job_leaf_name(qualified: const u8[:]) -> const u8[:] {
     }
 }
 
-fn dispatch_registered_job<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, job: ClaimedJob,
-                                payload: const u8[:]) -> bool, kboot_ddd::DomainError {
-    const for <Name, Worker, Meta> in decorated<Job, namespace kboot_jobs> {
+fn dispatch_registered_job_sync<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, job: ClaimedJob,
+                                     payload: const u8[:]) -> bool, kboot_ddd::DomainError {
+    const for <Name, Worker, Meta> in decorated<JobSync, namespace kboot_jobs> {
         let leaf = job_leaf_name(Name);
         let name_ok = (job.job_name[..] == Name) || (job.job_name[..] == leaf);
         let queue_ok = (Meta.queue == "*") || (Meta.queue == job.queue[..]);
@@ -869,13 +874,13 @@ fn dispatch_registered_job<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, job: Claime
     return false, kboot_ddd::err_not_found("job_handler", job.job_name[..]);
 }
 
-fn run_worker_once<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, queue: const u8[:],
-                        now_ms: i64, lease_ms: i64) -> bool, kboot_ddd::DomainError {
+fn run_worker_once_sync<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, queue: const u8[:],
+                             now_ms: i64, lease_ms: i64) -> bool, kboot_ddd::DomainError {
     var job = ClaimedJob { .. };
     var payload: u8[>..] = [];
     let claimed, cerr = claim_next_with_lease(db, queue, now_ms, lease_ms, job, payload);
     if kboot_ddd::is_err(cerr) || !claimed { return false, cerr; }
-    return dispatch_registered_job(db, ctx, job, payload[..]);
+    return dispatch_registered_job_sync(db, ctx, job, payload[..]);
 }
 
 // Convert UTC epoch milliseconds to (minute, hour, dom, month, dow) using Howard Hinnant's civil-from-days.
@@ -898,8 +903,26 @@ fn utc_parts_from_ms(now_ms: i64) -> i64, i64, i64, i64, i64 {
     return minute, hour, dom, month, dow;
 }
 
-// Evaluate every `@Scheduled(cron, name)` task in `namespace kboot_jobs` and run due ones once per minute.
-fn tick_scheduled_jobs<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, now_ms: i64) -> i64 {
+// Evaluate every `@ScheduledSync(cron, name)` task in `namespace kboot_jobs` and run due ones once per minute.
+fn tick_scheduled_jobs_sync<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, now_ms: i64) -> i64 {
+    let minute, hour, dom, month, dow = utc_parts_from_ms(now_ms);
+    let cur_min_start = (now_ms / 60000) * 60000;
+    let next_min_start = cur_min_start + 60000;
+    var ran: i64 = 0;
+    const for <Name, Task, Meta> in decorated<ScheduledSync, namespace kboot_jobs> {
+        if cron_matches(Meta.cron, minute, hour, dom, month, dow) {
+            let _ = schedule_register(db, Meta.name, Meta.cron, 60000, cur_min_start);
+            if schedule_claim_due(db, Meta.name, now_ms, next_min_start) {
+                Task(db, ctx, now_ms);
+                ran += 1;
+            }
+        }
+    }
+    return ran;
+}
+
+// Async-First scheduler tick for `@Scheduled(cron, name)` in `namespace kboot_jobs`.
+async fn tick_scheduled_jobs<Ctx>(db: kboot_orm::Db, ctx: const Ctx&, now_ms: i64) -> i64 {
     let minute, hour, dom, month, dow = utc_parts_from_ms(now_ms);
     let cur_min_start = (now_ms / 60000) * 60000;
     let next_min_start = cur_min_start + 60000;
@@ -908,7 +931,7 @@ fn tick_scheduled_jobs<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, now_ms: i64) ->
         if cron_matches(Meta.cron, minute, hour, dom, month, dow) {
             let _ = schedule_register(db, Meta.name, Meta.cron, 60000, cur_min_start);
             if schedule_claim_due(db, Meta.name, now_ms, next_min_start) {
-                Task(db, ctx, now_ms);
+                await Task(db, ctx, now_ms);
                 ran += 1;
             }
         }
@@ -928,9 +951,26 @@ fn jobs_manifest_json(out: u8[>..]&) {
         out.push('}');
         jc += 1;
     }
+    const for <Name, Worker, Meta> in decorated<JobSync, namespace kboot_jobs> {
+        if jc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"name\":"); json::format_string(out, job_leaf_name(Name));
+        out.append(",\"queue\":"); json::format_string(out, Meta.queue);
+        out.append(",\"max_retries\":"); json::format_int(out, Meta.max_retries);
+        out.push('}');
+        jc += 1;
+    }
     out.append("],\"schedules\":[");
     var sc: i64 = 0;
     const for <Name, Task, Meta> in decorated<Scheduled, namespace kboot_jobs> {
+        if sc > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"name\":"); json::format_string(out, Meta.name);
+        out.append(",\"cron\":"); json::format_string(out, Meta.cron);
+        out.push('}');
+        sc += 1;
+    }
+    const for <Name, Task, Meta> in decorated<ScheduledSync, namespace kboot_jobs> {
         if sc > 0 { out.push(','); }
         out.append("{\"handler\":"); json::format_string(out, Name);
         out.append(",\"name\":"); json::format_string(out, Meta.name);
@@ -954,11 +994,9 @@ fn fail(job: ClaimedJob, db: const kboot_orm::Db&, err_msg: const u8[:], base_ba
 }
 
 // ---------------------------------------------------------------------------
-// Async-First `@AsyncJob` & Disposable `JobLeaseGuard` (`using var lease = ...`)
+// Async-First `@Job` Worker & Disposable `JobLeaseGuard` (`using var lease = ...`)
 // (Formally verified by specs/tla/AsyncJobLeaseCancel.tla)
 // ---------------------------------------------------------------------------
-
-decorator AsyncJob(queue: const u8[:], max_retries: i64) on async fn;
 
 // Fixed-layout (`AK_FIXED`), cancel-safe disposable job lease guard.
 // If an async worker returns false OR is cancelled mid-await before `job_lease_complete` succeeds,
@@ -1052,16 +1090,16 @@ fn dispose(g: JobLeaseGuard&) {
     }
 }
 
-// Compile-time async job worker runner using `using var lease = job_lease_claim_using(...)`.
+// Primary Async-First job worker runner using `using var lease = job_lease_claim_using(...)`.
 // Handler signature in `namespace kboot_jobs`:
-//   @AsyncJob("default", 3)
-//   async fn kboot_jobs::my_job(db: kboot_orm::Db, ctx: Ctx&, job_id: const u8[:], payload: const u8[:]) -> bool
-async fn run_async_worker_once<Ctx>(db: kboot_orm::Db, ctx: Ctx&, queue: const u8[:],
-                                    now_ms: i64, lease_ms: i64) -> bool {
+//   @Job("default", 3)
+//   async fn kboot_jobs::my_job(db: kboot_orm::Db, ctx: const Ctx&, job_id: const u8[:], payload: const u8[:]) -> bool
+async fn run_worker_once<Ctx>(db: kboot_orm::Db, ctx: const Ctx&, queue: const u8[:],
+                              now_ms: i64, lease_ms: i64) -> bool {
     var payload: u8[>..] = [];
     using var lease = job_lease_claim_using(db, queue, now_ms, lease_ms, payload);
     if !lease.active { return false; }
-    const for <Name, Worker, Meta> in decorated<AsyncJob, namespace kboot_jobs> {
+    const for <Name, Worker, Meta> in decorated<Job, namespace kboot_jobs> {
         let leaf = job_leaf_name(Name);
         let name_ok = (lease.job_name[..lease.job_name_len] == Name) || (lease.job_name[..lease.job_name_len] == leaf);
         let queue_ok = (Meta.queue == "*") || (Meta.queue == lease.queue[..lease.queue_len]);
@@ -1077,4 +1115,9 @@ async fn run_async_worker_once<Ctx>(db: kboot_orm::Db, ctx: Ctx&, queue: const u
     }
     let _ = job_lease_fail(lease, "unregistered_async_job_handler", 100);
     return false;
+}
+
+async fn run_async_worker_once<Ctx>(db: kboot_orm::Db, ctx: const Ctx&, queue: const u8[:],
+                                    now_ms: i64, lease_ms: i64) -> bool {
+    return await run_worker_once(db, ctx, queue, now_ms, lease_ms);
 }

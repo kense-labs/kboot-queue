@@ -4,12 +4,18 @@ import kboot_orm;
 import kboot_ddd;
 
 @kboot_queue::Job("emails", 3)
-fn send_welcome_email(payload: const u8[:]) -> bool {
+async fn send_welcome_email(payload: const u8[:]) -> bool {
+    await yield_now();
     return find(payload, "roy@kense.ai") >= 0;
 }
 
 @kboot_queue::Scheduled("*/5 * * * *", "sweep_stale_todos")
-fn sweep_job() -> i64 { return 1; }
+async fn sweep_job() -> i64 { await yield_now(); return 1; }
+
+@kboot_queue::JobSync("sync_emails", 2)
+fn send_welcome_email_sync(payload: const u8[:]) -> bool {
+    return find(payload, "roy@kense.ai") >= 0;
+}
 
 fn main() {
     var db, e0 = kboot_orm::db_open_sqlite(":memory:");
@@ -31,7 +37,8 @@ fn main() {
     var payload: u8[>..] = [];
     let got1, ec1 = kboot_queue::claim_next(db, "emails", now, claimed, payload);
     assert(!kboot_ddd::is_err(ec1) && got1 && claimed.attempts == 1);
-    assert(send_welcome_email(payload[..]));
+    assert(send_welcome_email(payload[..]).join());
+    assert(send_welcome_email_sync(payload[..]));
 
     // Simulate transient failure -> requeued with backoff (not dead yet since max_retries=2)
     let dead1, ef1 = kboot_queue::job_fail(db, claimed, "smtp timeout", 10);
