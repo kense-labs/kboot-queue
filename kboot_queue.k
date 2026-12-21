@@ -712,7 +712,7 @@ checkfree fn cron_parse_nonneg(s: const u8[:]) -> i64, bool {
     for i in 0..s.len {
         let c = s[i];
         guard c >= '0' && c <= '9' else { return 0, false; }
-        acc = acc * 10 + ((c - '0') as i64);
+        acc = acc * 10 + (c - '0');
     }
     return acc, true;
 }
